@@ -1,0 +1,425 @@
+#include <ESP8266WiFi.h>
+#include <WiFiClientSecure.h>
+#include <ESP8266HTTPClient.h>
+
+// ================= WIFI =================
+#define WLAN_SSID       "Co Ca"
+#define WLAN_PASS       "P280701T011005"
+
+// ================= ADAFRUIT IO =================
+#define AIO_SERVER      "io.adafruit.com"
+#define AIO_SERVERPORT  1883
+#define AIO_USERNAME    "username"
+#define AIO_KEY         "aio_key"
+
+// ================= CHÂN ACTUATOR EDGE =================
+#define LED_XANH    D1
+#define LED_VANG    D2
+#define LED_DO      D5
+#define BUZZER      D6
+#define RELAY_QUAT  D7
+
+#define RELAY_ACTIVE_LOW false
+
+// ================= BUZZER TIME =================
+#define BUZZER_BAD_TIME      1500
+#define BUZZER_ANOMALY_TIME  2500
+
+WiFiClientSecure httpsClient;
+
+// ================= DỮ LIỆU GATEWAY =================
+float nhietdo = 0;
+float doam = 0;
+float bui = 0;
+int mq135 = 1;
+int pir = 0;
+int mucdo = 0;
+
+// ================= BASELINE BỤI =================
+#define N 20
+float buiBuffer[N];
+int indexBui = 0;
+int soMauBui = 0;
+
+unsigned long lastRead = 0;
+const unsigned long READ_INTERVAL = 20000;
+
+// ================= WIFI =================
+void ketNoiWiFi() {
+  Serial.print("Dang ket noi WiFi: ");
+  Serial.println(WLAN_SSID);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WLAN_SSID, WLAN_PASS);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.println("WiFi OK");
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+// ================= TÁCH VALUE TỪ JSON =================
+String layValueTuJson(String payload) {
+  String key = "\"value\":\"";
+  int start = payload.indexOf(key);
+
+  if (start == -1) {
+    return "";
+  }
+
+  start += key.length();
+
+  int end = payload.indexOf("\"", start);
+
+  if (end == -1) {
+    return "";
+  }
+
+  return payload.substring(start, end);
+}
+
+// ================= ĐỌC FEED CUỐI =================
+String docFeedString(String feedKey) {
+  if (WiFi.status() != WL_CONNECTED) {
+    ketNoiWiFi();
+  }
+
+  httpsClient.setInsecure();
+
+  HTTPClient http;
+
+  String url = "https://io.adafruit.com/api/v2/";
+  url += AIO_USERNAME;
+  url += "/feeds/";
+  url += feedKey;
+  url += "/data/last";
+
+  http.begin(httpsClient, url);
+  http.addHeader("X-AIO-Key", AIO_KEY);
+
+  int httpCode = http.GET();
+
+  if (httpCode != 200) {
+    Serial.print("Loi doc feed ");
+    Serial.print(feedKey);
+    Serial.print(" | HTTP code: ");
+    Serial.println(httpCode);
+
+    String err = http.getString();
+    Serial.println(err);
+
+    http.end();
+    return "";
+  }
+
+  String payload = http.getString();
+  http.end();
+
+  String value = layValueTuJson(payload);
+
+  return value;
+}
+
+float docFeedFloat(String feedKey) {
+  String value = docFeedString(feedKey);
+
+  if (value == "") {
+    return 0;
+  }
+
+  return value.toFloat();
+}
+
+int docFeedInt(String feedKey) {
+  String value = docFeedString(feedKey);
+
+  if (value == "") {
+    return 0;
+  }
+
+  return value.toInt();
+}
+
+// ================= GỬI FEED =================
+bool guiFeed(String feedKey, String value) {
+  if (WiFi.status() != WL_CONNECTED) {
+    ketNoiWiFi();
+  }
+
+  httpsClient.setInsecure();
+
+  HTTPClient http;
+
+  String url = "https://io.adafruit.com/api/v2/";
+  url += AIO_USERNAME;
+  url += "/feeds/";
+  url += feedKey;
+  url += "/data";
+
+  http.begin(httpsClient, url);
+  http.addHeader("X-AIO-Key", AIO_KEY);
+  http.addHeader("Content-Type", "application/json");
+
+  String body = "{\"value\":\"" + value + "\"}";
+
+  int httpCode = http.POST(body);
+  http.end();
+
+  if (httpCode == 200 || httpCode == 201) {
+    return true;
+  }
+
+  Serial.print("Loi gui feed ");
+  Serial.print(feedKey);
+  Serial.print(" | HTTP code: ");
+  Serial.println(httpCode);
+
+  return false;
+}
+
+// ================= ĐỌC DỮ LIỆU GATEWAY =================
+void docDuLieuGateway() {
+  nhietdo = docFeedFloat("nhietdo");
+  doam = docFeedFloat("doam");
+  bui = docFeedFloat("bui");
+  mq135 = docFeedInt("mq135");
+  pir = docFeedInt("pir");
+  mucdo = docFeedInt("mucdo");
+
+  Serial.println("===== DU LIEU TU GATEWAY =====");
+  Serial.print("Nhiet do: "); Serial.println(nhietdo);
+  Serial.print("Do am: "); Serial.println(doam);
+  Serial.print("Bui: "); Serial.println(bui);
+  Serial.print("MQ135: "); Serial.println(mq135);
+  Serial.print("PIR: "); Serial.println(pir);
+  Serial.print("Muc do: "); Serial.println(mucdo);
+}
+
+// ================= BASELINE BỤI =================
+void capNhatBuiBuffer(float giaTriBui) {
+  buiBuffer[indexBui] = giaTriBui;
+
+  indexBui++;
+
+  if (indexBui >= N) {
+    indexBui = 0;
+  }
+
+  if (soMauBui < N) {
+    soMauBui++;
+  }
+}
+
+float tinhTrungBinhBui() {
+  if (soMauBui == 0) {
+    return 0;
+  }
+
+  float tong = 0;
+
+  for (int i = 0; i < soMauBui; i++) {
+    tong += buiBuffer[i];
+  }
+
+  return tong / soMauBui;
+}
+
+float tinhDoLechChuanBui(float mean) {
+  if (soMauBui < 2) {
+    return 1.0;
+  }
+
+  float tong = 0;
+
+  for (int i = 0; i < soMauBui; i++) {
+    float diff = buiBuffer[i] - mean;
+    tong += diff * diff;
+  }
+
+  float sd = sqrt(tong / soMauBui);
+
+  if (sd < 1.0) {
+    sd = 1.0;
+  }
+
+  return sd;
+}
+
+// ================= RELAY =================
+void dieuKhienRelay(bool bat) {
+  if (RELAY_ACTIVE_LOW) {
+    digitalWrite(RELAY_QUAT, bat ? LOW : HIGH);
+  } else {
+    digitalWrite(RELAY_QUAT, bat ? HIGH : LOW);
+  }
+}
+
+// ================= TẮT ACTUATOR =================
+void tatTatCa() {
+  digitalWrite(LED_XANH, LOW);
+  digitalWrite(LED_VANG, LOW);
+  digitalWrite(LED_DO, LOW);
+  digitalWrite(BUZZER, LOW);
+  dieuKhienRelay(false);
+}
+
+// ================= CẬP NHẬT ACTUATOR =================
+void capNhatActuator(int trangthai, bool anomaly) {
+  tatTatCa();
+
+  if (anomaly || trangthai == 5) {
+    digitalWrite(LED_DO, HIGH);
+    digitalWrite(BUZZER, HIGH);
+    dieuKhienRelay(true);
+
+    delay(BUZZER_ANOMALY_TIME);
+
+    digitalWrite(BUZZER, LOW);
+  }
+  else if (trangthai == 2) {
+    digitalWrite(LED_DO, HIGH);
+    digitalWrite(BUZZER, HIGH);
+    dieuKhienRelay(true);
+
+    delay(BUZZER_BAD_TIME);
+
+    digitalWrite(BUZZER, LOW);
+  }
+  else if (trangthai == 3) {
+    digitalWrite(LED_VANG, HIGH);
+    dieuKhienRelay(true);
+  }
+  else if (trangthai == 4) {
+    digitalWrite(LED_VANG, HIGH);
+    dieuKhienRelay(true);
+  }
+  else if (trangthai == 1) {
+    digitalWrite(LED_VANG, HIGH);
+    dieuKhienRelay(false);
+  }
+  else {
+    digitalWrite(LED_XANH, HIGH);
+    dieuKhienRelay(false);
+  }
+}
+
+// ================= XỬ LÝ EDGE =================
+void xuLyEdge() {
+  float meanBui = tinhTrungBinhBui();
+  float sdBui = tinhDoLechChuanBui(meanBui);
+
+  bool anomaly = false;
+
+  if (soMauBui >= 10) {
+    if (bui > meanBui + 2.5 * sdBui) {
+      anomaly = true;
+    }
+  }
+
+  if (mq135 == 0 && bui > 35) {
+    anomaly = true;
+  }
+
+  if (nhietdo > 38 || doam > 85 || doam < 20) {
+    anomaly = true;
+  }
+
+  int trangthai = 0;
+
+  if (anomaly) {
+    trangthai = 5;
+  }
+  else if (bui > 35 && nhietdo > 30) {
+    trangthai = 3;
+  }
+  else if (pir == 1 && mq135 == 0) {
+    trangthai = 4;
+  }
+  else if (mucdo == 2) {
+    trangthai = 2;
+  }
+  else if (mucdo == 1) {
+    trangthai = 1;
+  }
+  else {
+    trangthai = 0;
+  }
+
+  capNhatActuator(trangthai, anomaly);
+
+  bool ok1 = guiFeed("anomaly", anomaly ? "1" : "0");
+  bool ok2 = guiFeed("trangthai", String(trangthai));
+
+  Serial.println("========== EDGE ==========");
+  Serial.print("Mean bui: "); Serial.println(meanBui);
+  Serial.print("SD bui: "); Serial.println(sdBui);
+  Serial.print("Anomaly: "); Serial.println(anomaly ? "CO" : "KHONG");
+  Serial.print("Trang thai: "); Serial.println(trangthai);
+  Serial.print("Gui anomaly: "); Serial.println(ok1 ? "OK" : "LOI");
+  Serial.print("Gui trangthai: "); Serial.println(ok2 ? "OK" : "LOI");
+  Serial.println("==========================");
+
+  capNhatBuiBuffer(bui);
+}
+
+// ================= TEST ACTUATOR KHI KHỞI ĐỘNG =================
+void testActuator() {
+  Serial.println("Test LED/Buzzer/Relay");
+
+  digitalWrite(LED_XANH, HIGH);
+  delay(700);
+  digitalWrite(LED_XANH, LOW);
+
+  digitalWrite(LED_VANG, HIGH);
+  delay(700);
+  digitalWrite(LED_VANG, LOW);
+
+  digitalWrite(LED_DO, HIGH);
+  delay(700);
+  digitalWrite(LED_DO, LOW);
+
+  digitalWrite(BUZZER, HIGH);
+  delay(700);
+  digitalWrite(BUZZER, LOW);
+
+  dieuKhienRelay(true);
+  delay(1500);
+  dieuKhienRelay(false);
+
+  tatTatCa();
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(LED_XANH, OUTPUT);
+  pinMode(LED_VANG, OUTPUT);
+  pinMode(LED_DO, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+  pinMode(RELAY_QUAT, OUTPUT);
+
+  tatTatCa();
+
+  testActuator();
+
+  ketNoiWiFi();
+
+  Serial.println("ESP8266 Edge da san sang!");
+}
+
+// ================= LOOP =================
+void loop() {
+  if (millis() - lastRead >= READ_INTERVAL) {
+    lastRead = millis();
+
+    docDuLieuGateway();
+    xuLyEdge();
+  }
+}

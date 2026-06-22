@@ -1,0 +1,421 @@
+#include <ESP8266WiFi.h>
+#include <WiFiClientSecure.h>
+
+#include "Adafruit_MQTT.h"
+#include "Adafruit_MQTT_Client.h"
+
+#include <UniversalTelegramBot.h>
+#include <ArduinoJson.h>
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+
+// ================= WIFI =================
+#define WLAN_SSID       "Co Ca"
+#define WLAN_PASS       "P280701T011005"
+
+// ================= ADAFRUIT IO =================
+#define AIO_SERVER      "io.adafruit.com"
+#define AIO_SERVERPORT  1883
+#define AIO_USERNAME    "username"
+#define AIO_KEY         "aio_key"
+
+// ================= TELEGRAM =================
+#define BOT_TOKEN       "8811083335:AAEopbweWzuEobCcleWs7Y-GA3xxAIdfeuo"
+#define CHAT_ID         "7055191983"
+
+// ================= CHÂN CẢM BIẾN =================
+#define DHT_PIN    D1
+#define PIR_PIN    D2
+#define MQ135_PIN  D7
+#define LED_GP2Y   D6
+#define VO_PIN     A0
+
+// LCD I2C: SDA = D3/GPIO0, SCL = D4/GPIO2
+#define LCD_SDA_GPIO 0
+#define LCD_SCL_GPIO 2
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+DHT dht(DHT_PIN, DHT22);
+
+// ================= ADAFRUIT MQTT =================
+WiFiClient client;
+
+Adafruit_MQTT_Client mqtt(
+  &client,
+  AIO_SERVER,
+  AIO_SERVERPORT,
+  "gateway8266",
+  AIO_USERNAME,
+  AIO_KEY
+);
+
+Adafruit_MQTT_Publish feedNhietDo =
+  Adafruit_MQTT_Publish(&mqtt, AIO_USERNAME "/feeds/nhietdo");
+
+Adafruit_MQTT_Publish feedDoAm =
+  Adafruit_MQTT_Publish(&mqtt, AIO_USERNAME "/feeds/doam");
+
+Adafruit_MQTT_Publish feedBui =
+  Adafruit_MQTT_Publish(&mqtt, AIO_USERNAME "/feeds/bui");
+
+Adafruit_MQTT_Publish feedMQ135 =
+  Adafruit_MQTT_Publish(&mqtt, AIO_USERNAME "/feeds/mq135");
+
+Adafruit_MQTT_Publish feedPIR =
+  Adafruit_MQTT_Publish(&mqtt, AIO_USERNAME "/feeds/pir");
+
+Adafruit_MQTT_Publish feedMucDo =
+  Adafruit_MQTT_Publish(&mqtt, AIO_USERNAME "/feeds/mucdo");
+
+// ================= TELEGRAM =================
+WiFiClientSecure secured_client;
+UniversalTelegramBot bot(BOT_TOKEN, secured_client);
+
+// ================= THỜI GIAN =================
+unsigned long lastSendAdafruit = 0;
+unsigned long lastTelegram = 0;
+unsigned long lastSwitchLCD = 0;
+
+const unsigned long ADAFRUIT_INTERVAL = 20000;   // 20 giây gửi 1 lần
+const unsigned long TELEGRAM_COOLDOWN = 60000;   // 60 giây mới báo lại
+const unsigned long LCD_INTERVAL      = 3000;
+
+// ================= LỌC EMA =================
+float nhietdoLoc = 0;
+float doamLoc = 0;
+float buiLoc = 0;
+bool daKhoiTaoLoc = false;
+
+float locEMA(float giaTriMoi, float giaTriCu, float alpha) {
+  return alpha * giaTriMoi + (1.0 - alpha) * giaTriCu;
+}
+
+// ================= ĐỌC GP2Y =================
+float docBuiMin() {
+  digitalWrite(LED_GP2Y, LOW);
+  delayMicroseconds(280);
+
+  int raw = analogRead(VO_PIN);
+
+  delayMicroseconds(40);
+  digitalWrite(LED_GP2Y, HIGH);
+  delayMicroseconds(9680);
+
+  float voltage = raw * (3.3 / 1023.0);
+  float bui = 200.0 * voltage - 0.1;
+
+  if (bui < 0) bui = 0;
+
+  return bui;
+}
+
+// ================= ĐÁNH GIÁ KHÔNG KHÍ =================
+// 0 = tốt
+// 1 = trung bình
+// 2 = xấu
+int danhGiaKhongKhi(float nhietdo, float doam, float bui, int mq135) {
+  if (bui > 35 || mq135 == LOW || nhietdo > 33 || doam > 70 || doam < 30) {
+    return 2;
+  }
+
+  if (bui > 15 || nhietdo > 30 || doam > 60) {
+    return 1;
+  }
+
+  return 0;
+}
+
+// ================= WIFI =================
+void ketNoiWiFi() {
+  Serial.println();
+  Serial.print("Dang ket noi WiFi: ");
+  Serial.println(WLAN_SSID);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Ket noi WiFi");
+  lcd.setCursor(0, 1);
+  lcd.print("Dang cho...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WLAN_SSID, WLAN_PASS);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.println("WiFi OK");
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("WiFi OK");
+  lcd.setCursor(0, 1);
+  lcd.print(WiFi.localIP());
+
+  delay(1500);
+}
+
+// ================= ADAFRUIT =================
+void ketNoiAdafruit() {
+  if (mqtt.connected()) {
+    return;
+  }
+
+  Serial.print("Dang ket noi Adafruit IO... ");
+
+  int8_t ret;
+  uint8_t retries = 3;
+
+  while ((ret = mqtt.connect()) != 0) {
+    Serial.println();
+    Serial.print("Loi MQTT: ");
+    Serial.println(ret);
+    Serial.println(mqtt.connectErrorString(ret));
+
+    mqtt.disconnect();
+    delay(5000);
+
+    retries--;
+
+    if (retries == 0) {
+      Serial.println("Khong ket noi duoc Adafruit IO!");
+      return;
+    }
+  }
+
+  Serial.println("Adafruit IO OK!");
+}
+
+void guiAdafruit(float nhietdo, float doam, float bui, int mq135, int pir, int mucDo) {
+  if (millis() - lastSendAdafruit < ADAFRUIT_INTERVAL) {
+    return;
+  }
+
+  lastSendAdafruit = millis();
+
+  ketNoiAdafruit();
+
+  if (!mqtt.connected()) {
+    Serial.println("Bo qua gui Adafruit vi mat MQTT");
+    return;
+  }
+
+  bool ok = true;
+
+  ok &= feedNhietDo.publish(nhietdo);
+  ok &= feedDoAm.publish(doam);
+  ok &= feedBui.publish(bui);
+  ok &= feedMQ135.publish(mq135 == HIGH ? 1 : 0);
+  ok &= feedPIR.publish(pir == HIGH ? 1 : 0);
+  ok &= feedMucDo.publish(mucDo);
+
+  if (ok) {
+    Serial.println("Da gui du lieu len Adafruit IO!");
+  } else {
+    Serial.println("Gui du lieu len Adafruit IO that bai!");
+  }
+}
+
+// ================= TELEGRAM =================
+void guiTelegramCanhBao(float nhietdo, float doam, float bui, int mq135, int pir, int mucDo, bool batThuong) {
+  if (mucDo < 2 && !batThuong) {
+    return;
+  }
+
+  if (millis() - lastTelegram < TELEGRAM_COOLDOWN) {
+    return;
+  }
+
+  lastTelegram = millis();
+
+  String mucDoText;
+
+  if (mucDo == 0) {
+    mucDoText = "TOT";
+  }
+  else if (mucDo == 1) {
+    mucDoText = "TRUNG BINH";
+  }
+  else {
+    mucDoText = "XAU";
+  }
+
+  String message = "";
+  message += "CANH BAO CHAT LUONG KHONG KHI!\n";
+  message += "Nhiet do: " + String(nhietdo, 1) + " C\n";
+  message += "Do am: " + String(doam, 1) + " %\n";
+  message += "Bui: " + String(bui, 1) + " ug/m3\n";
+  message += "MQ135: " + String(mq135 == HIGH ? "OK" : "O nhiem") + "\n";
+  message += "PIR: " + String(pir == HIGH ? "Co nguoi" : "Trong phong") + "\n";
+  message += "Muc do: " + mucDoText + "\n";
+
+  if (batThuong) {
+    message += "Trang thai: BAT THUONG!";
+  }
+
+  bool sent = bot.sendMessage(CHAT_ID, message, "");
+
+  if (sent) {
+    Serial.println("Da gui canh bao Telegram!");
+  } else {
+    Serial.println("Loi gui Telegram!");
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Wire.begin(LCD_SDA_GPIO, LCD_SCL_GPIO);
+
+  lcd.init();
+  lcd.backlight();
+
+  dht.begin();
+
+  pinMode(PIR_PIN, INPUT);
+  pinMode(MQ135_PIN, INPUT);
+
+  pinMode(LED_GP2Y, OUTPUT);
+  digitalWrite(LED_GP2Y, HIGH);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("IoT Air Quality");
+  lcd.setCursor(0, 1);
+  lcd.print("Gateway ESP8266");
+  delay(1500);
+
+  ketNoiWiFi();
+
+  secured_client.setInsecure();
+
+  bot.sendMessage(CHAT_ID, "Gateway ESP8266 da khoi dong!", "");
+
+  ketNoiAdafruit();
+}
+
+// ================= LOOP =================
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    ketNoiWiFi();
+  }
+
+  mqtt.processPackets(10);
+  mqtt.ping();
+
+  // ===== ĐỌC RAW =====
+  float nhietdoRaw = dht.readTemperature();
+  float doamRaw = dht.readHumidity();
+  float buiRaw = docBuiMin();
+
+  int pir = digitalRead(PIR_PIN);
+  int mq135 = digitalRead(MQ135_PIN);
+
+  if (isnan(nhietdoRaw) || isnan(doamRaw)) {
+    Serial.println("LOI DHT22!");
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("LOI DHT22!");
+    delay(1000);
+    return;
+  }
+
+  // ===== LỌC EMA =====
+  if (!daKhoiTaoLoc) {
+    nhietdoLoc = nhietdoRaw;
+    doamLoc = doamRaw;
+    buiLoc = buiRaw;
+    daKhoiTaoLoc = true;
+  } else {
+    nhietdoLoc = locEMA(nhietdoRaw, nhietdoLoc, 0.2);
+    doamLoc = locEMA(doamRaw, doamLoc, 0.2);
+    buiLoc = locEMA(buiRaw, buiLoc, 0.3);
+  }
+
+  float nhietdo = nhietdoLoc;
+  float doam = doamLoc;
+  float bui = buiLoc;
+
+  int mucDo = danhGiaKhongKhi(nhietdo, doam, bui, mq135);
+  bool batThuong = (mq135 == LOW && bui > 35);
+
+  Serial.println("==============");
+  Serial.print("T raw: "); Serial.print(nhietdoRaw, 1);
+  Serial.print(" | T loc: "); Serial.println(nhietdo, 1);
+
+  Serial.print("H raw: "); Serial.print(doamRaw, 1);
+  Serial.print(" | H loc: "); Serial.println(doam, 1);
+
+  Serial.print("Bui raw: "); Serial.print(buiRaw, 1);
+  Serial.print(" | Bui loc: "); Serial.println(bui, 1);
+
+  Serial.print("PIR: ");
+  Serial.println(pir ? "Co nguoi" : "Trong");
+
+  Serial.print("MQ135: ");
+  Serial.println(mq135 ? "OK" : "O nhiem");
+
+  Serial.print("Muc do: ");
+  Serial.println(mucDo == 0 ? "TOT" : mucDo == 1 ? "TRUNG BINH" : "XAU");
+
+  guiAdafruit(nhietdo, doam, bui, mq135, pir, mucDo);
+
+  guiTelegramCanhBao(nhietdo, doam, bui, mq135, pir, mucDo, batThuong);
+
+  // ===== LCD XOAY VÒNG =====
+  static bool manHien = false;
+
+  if (millis() - lastSwitchLCD > LCD_INTERVAL) {
+    manHien = !manHien;
+    lastSwitchLCD = millis();
+    lcd.clear();
+  }
+
+  if (!manHien) {
+    lcd.setCursor(0, 0);
+    lcd.print("T:");
+    lcd.print(nhietdo, 1);
+    lcd.print("C H:");
+    lcd.print(doam, 0);
+    lcd.print("%");
+
+    lcd.setCursor(0, 1);
+
+    if (mucDo == 0) {
+      lcd.print("KK: Tot       ");
+    }
+    else if (mucDo == 1) {
+      lcd.print("KK: TB        ");
+    }
+    else {
+      lcd.print("KK: Xau!      ");
+    }
+  }
+  else {
+    lcd.setCursor(0, 0);
+    lcd.print("Bui:");
+    lcd.print(bui, 1);
+    lcd.print(" ug/m3");
+
+    lcd.setCursor(0, 1);
+
+    if (pir) {
+      lcd.print("Co nguoi      ");
+    } else {
+      lcd.print("Trong phong   ");
+    }
+  }
+
+  delay(1000);
+}
